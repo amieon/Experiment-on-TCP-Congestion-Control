@@ -83,7 +83,7 @@ public class TCP_Receiver extends TCP_Receiver_ADT {
 
     @Override
     public void reply(TCP_PACKET replyPack) {
-        tcpH.setTh_eflag((byte)1); // 接收方反馈不设置错误
+        tcpH.setTh_eflag((byte)7); // 接收方反馈不设置错误
         client.send(replyPack);
     }
 }

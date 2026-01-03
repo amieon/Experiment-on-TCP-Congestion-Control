@@ -1,6 +1,8 @@
 package com.ouc.tcp.test;
 
 import com.ouc.tcp.client.TCP_Sender_ADT;
+import com.ouc.tcp.client.UDT_RetransTask;
+import com.ouc.tcp.client.UDT_Timer;
 import com.ouc.tcp.message.*;
 
 public class TCP_Sender extends TCP_Sender_ADT {
@@ -14,28 +16,37 @@ public class TCP_Sender extends TCP_Sender_ADT {
         super.initTCP_Sender(this);
     }
 
+    private UDT_Timer timer; // 计时器
+    private UDT_RetransTask reTrans; // 重传任务
+
     @Override
     public void rdt_send(int dataIndex, int[] appData) {
-        // 1. 生成TCP数据报
-        tcpH.setTh_seq(dataIndex * appData.length + 1); // 字节流序号
+        // 1. 打包及计算校验和 (同前)
+        tcpH.setTh_seq(dataIndex * appData.length + 1);
         tcpS.setData(appData);
         tcpPack = new TCP_PACKET(tcpH, tcpS, destinAddr);
-
-        // 2. 计算并设置校验和
         tcpH.setTh_sum(CheckSum.computeChkSum(tcpPack));
         tcpPack.setTcpH(tcpH);
-        // 3. 发送数据
-        flag = 0; // 重置标志位
+
+        // 2. 发送数据
+        flag = 0;
         udt_send(tcpPack);
 
-        // 4. 等待ACK (忙等待，直到recv方法将其改为1)
+        // 3. 【RDT 3.0 新增】：启动计时器
+        // 创建一个新的重传任务和计时器
+        timer = new UDT_Timer();
+        reTrans = new UDT_RetransTask(client, tcpPack);
+        // 每隔 3000ms (3秒) 执行一次重传任务，直到计时器被取消
+        timer.schedule(reTrans, 3000, 3000);
+
+        // 4. 等待 ACK
         while (flag == 0);
     }
 
     @Override
     public void udt_send(TCP_PACKET stcpPack) {
         // eFlag设置为0，表示发送方不主动构造错误，错误由Server模拟产生
-        tcpH.setTh_eflag((byte)1);
+        tcpH.setTh_eflag((byte)7);
         client.send(stcpPack);
     }
 
@@ -59,15 +70,26 @@ public class TCP_Sender extends TCP_Sender_ADT {
 
     @Override
     public void recv(TCP_PACKET recvPack) {
-        // RDT 2.2 依然要检查反馈包是否有位错
+        // 1. 检查校验和
         if (CheckSum.computeChkSum(recvPack) != recvPack.getTcpH().getTh_sum()) {
-            System.out.println("Corrupted ACK received. Retransmitting...");
-            udt_send(tcpPack);
-            return;
+            System.out.println("Corrupted ACK received. Do nothing, wait for timeout.");
+            return; // RDT 3.0 中，收到坏包通常不行动，等超时即可
         }
 
-        // 正常的 ACK 序号入队
-        ackQueue.add(recvPack.getTcpH().getTh_ack());
-        waitACK();
+        int currentAck = recvPack.getTcpH().getTh_ack();
+
+        // 2. 检查序号是否是当前等待的
+        if (currentAck == tcpPack.getTcpH().getTh_seq()) {
+            System.out.println("ACK Received: " + currentAck);
+
+            // 【RDT 3.0 核心】：收到正确 ACK 后，必须手动停止计时器
+            if (timer != null) {
+                timer.cancel();
+            }
+
+            flag = 1; // 允许发送下一包
+        } else {
+            System.out.println("Old/Duplicate ACK. Ignore and wait for timeout.");
+        }
     }
 }
