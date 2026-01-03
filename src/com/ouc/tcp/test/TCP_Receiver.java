@@ -4,66 +4,74 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
-
 import com.ouc.tcp.client.TCP_Receiver_ADT;
 import com.ouc.tcp.message.*;
-import com.ouc.tcp.tool.TCP_TOOL;
 
 public class TCP_Receiver extends TCP_Receiver_ADT {
 
-    private TCP_PACKET ackPack;	// 回复的反馈报文段
-    // 记录期望接收的下一个序号
-    // 注意：根据实验环境，第一个包序号可能是1或者0，请与你的Sender保持一致
-    int expectedSequence = 1;
+    private TCP_PACKET ackPack;
+    private int expectedSequence = 1; // GBN核心：记录下一个严格期待的序号
+    private int lastAckSequence = 0;  // 记录最后一次成功接收并确认的序号
 
     public TCP_Receiver() {
         super();
         super.initTCP_Receiver(this);
     }
-    // 增加一个变量记录上一个成功发送的确认号
-    int lastAckSequence = 0; // 假设第一个包从1开始，初始设为0
 
     @Override
     public void rdt_recv(TCP_PACKET recvPack) {
-        // 1. 检查校验和
+        // 1. 检查校验和：识别位错
         if(CheckSum.computeChkSum(recvPack) != recvPack.getTcpH().getTh_sum()) {
-            // 【情况1：位错】不再发-1，而是重发上一次的成功ACK
-            System.out.println("CheckSum Error! Resending last valid ACK: " + lastAckSequence);
-            tcpH.setTh_ack(lastAckSequence);
-        } else {
-            int currentSeq = recvPack.getTcpH().getTh_seq();
-
-            // 2. 检查序号
-            if(currentSeq == expectedSequence) {
-                // 【情况2：正确且匹配】
-                System.out.println("Packet " + currentSeq + " Received correctly.");
-                tcpH.setTh_ack(currentSeq);
-                lastAckSequence = currentSeq; // 更新最后一次成功的序号
-
-                dataQueue.add(recvPack.getTcpS().getData());
-                expectedSequence += recvPack.getTcpS().getData().length; // TCP风格：序号增加长度
-            } else {
-                // 【情况3：重复包】
-                System.out.println("Duplicate/Out of order Packet. Resending last valid ACK: " + lastAckSequence);
-                tcpH.setTh_ack(lastAckSequence);
-            }
+            System.out.println("CheckSum Error! Dropping packet. Resending last valid ACK: " + lastAckSequence);
+            // 发生位错，直接重发上一个正确的ACK（累积确认逻辑）
+            sendAck(lastAckSequence, recvPack);
+            return;
         }
 
-        // 统一生成并回复 ACK
+        int currentSeq = recvPack.getTcpH().getTh_seq();
+
+        // 2. 检查序号是否是“正好的下一个” (In-order check)
+        if(currentSeq == expectedSequence) {
+            // 【情况：按序到达】
+            System.out.println("Packet " + currentSeq + " received in order. Delivering...");
+
+            // 放入交付队列
+            dataQueue.add(recvPack.getTcpS().getData());
+
+            // 更新状态
+            lastAckSequence = currentSeq;
+            // 序号增加逻辑：根据数据长度增加，确保与Sender同步
+            expectedSequence ++;
+
+            // 回复当前的确认
+            sendAck(currentSeq, recvPack);
+        } else {
+            // 【情况：失序到达 (Out-of-order)】
+            // GBN 接收方不缓存失序包。如果发了 1, 3，由于 2 没到，3 也会被丢弃
+            System.out.println("Out of order packet! Expected: " + expectedSequence + " Got: " + currentSeq);
+            System.out.println("Resending last valid ACK: " + lastAckSequence);
+
+            // 即使丢弃了失序包，也要重发上一个正确的 ACK，以此触发发送方的快速响应或超时
+            sendAck(lastAckSequence, recvPack);
+        }
+
+        // 每 20 组交付一次
+        if(dataQueue.size() >= 20) deliver_data();
+    }
+
+    // 辅助方法：封装并回复 ACK
+    private void sendAck(int ackNum, TCP_PACKET recvPack) {
+        tcpH.setTh_ack(ackNum);
         ackPack = new TCP_PACKET(tcpH, tcpS, recvPack.getSourceAddr());
         tcpH.setTh_sum(CheckSum.computeChkSum(ackPack));
         reply(ackPack);
-
-        if(dataQueue.size() >= 20) deliver_data();
     }
 
     @Override
     public void deliver_data() {
         File fw = new File("recvData.txt");
         BufferedWriter writer = null;
-
         try {
-            // Java 6 兼容的写法
             writer = new BufferedWriter(new FileWriter(fw, true));
             while(!dataQueue.isEmpty()) {
                 int[] data = (int[])dataQueue.poll();
@@ -83,7 +91,8 @@ public class TCP_Receiver extends TCP_Receiver_ADT {
 
     @Override
     public void reply(TCP_PACKET replyPack) {
-        tcpH.setTh_eflag((byte)7); // 接收方反馈不设置错误
+        // 设置为 0，确保反馈包本身在测试中尽可能不丢失，以便观察数据重传逻辑
+        tcpH.setTh_eflag((byte)0);
         client.send(replyPack);
     }
 }

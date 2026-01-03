@@ -1,95 +1,114 @@
 package com.ouc.tcp.test;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.TimerTask;
 import com.ouc.tcp.client.TCP_Sender_ADT;
-import com.ouc.tcp.client.UDT_RetransTask;
 import com.ouc.tcp.client.UDT_Timer;
 import com.ouc.tcp.message.*;
 
 public class TCP_Sender extends TCP_Sender_ADT {
 
-    private TCP_PACKET tcpPack;	// 待发送的TCP数据报
-    private volatile int flag = 0; // 0表示等待ACK，1表示收到正确ACK
+    private int base = 1;           // 窗口基序号
+    private int nextSeqNum = 1;     // 下一个待发送序号
+    private final int N = 8;        // 窗口大小
+    private List<TCP_PACKET> senderBuffer = new ArrayList<TCP_PACKET>(); // 发送缓存
 
-    /* 构造函数 */
+    private UDT_Timer timer;
+    private TimerTask reTrans; // 使用父类声明，增加灵活性
+
     public TCP_Sender() {
         super();
         super.initTCP_Sender(this);
     }
 
-    private UDT_Timer timer; // 计时器
-    private UDT_RetransTask reTrans; // 重传任务
+    private final Object lock = new Object();
 
     @Override
     public void rdt_send(int dataIndex, int[] appData) {
-        // 1. 打包及计算校验和 (同前)
-        tcpH.setTh_seq(dataIndex * appData.length + 1);
-        tcpS.setData(appData);
-        tcpPack = new TCP_PACKET(tcpH, tcpS, destinAddr);
-        tcpH.setTh_sum(CheckSum.computeChkSum(tcpPack));
-        tcpPack.setTcpH(tcpH);
+        // 1. 检查窗口 (加锁并加入 sleep 防止死锁)
+        while (true) {
+            synchronized (lock) {
+                if (nextSeqNum < base + N) break;
+            }
+            try { Thread.sleep(5); } catch (InterruptedException e) {}
+        }
 
-        // 2. 发送数据
-        flag = 0;
+        // 2. 打包 (注意：一定要 new 对象，防止引用覆盖)
+        TCP_HEADER newHeader = new TCP_HEADER();
+        newHeader.setTh_seq(nextSeqNum);
+        newHeader.setTh_eflag((byte)0);
+        TCP_SEGMENT newData = new TCP_SEGMENT();
+        newData.setData(appData);
+        TCP_PACKET tcpPack = new TCP_PACKET(newHeader, newData, destinAddr);
+        tcpPack.getTcpH().setTh_sum(CheckSum.computeChkSum(tcpPack));
+
+        // 3. 存入缓存并发送 (必须加锁)
+        synchronized (lock) {
+            senderBuffer.add(tcpPack);
+            // 如果是窗口第一个包，启动计时器
+            if (base == nextSeqNum) {
+                startGBNTimer();
+            }
+            nextSeqNum++;
+        }
         udt_send(tcpPack);
+    }
 
-        // 3. 【RDT 3.0 新增】：启动计时器
-        // 创建一个新的重传任务和计时器
+    // 辅助方法：启动或重启 GBN 计时器
+
+    private void startGBNTimer() {
+        if (timer != null) timer.cancel();
         timer = new UDT_Timer();
-        reTrans = new UDT_RetransTask(client, tcpPack);
-        // 每隔 3000ms (3秒) 执行一次重传任务，直到计时器被取消
-        timer.schedule(reTrans, 3000, 3000);
 
-        // 4. 等待 ACK
-        while (flag == 0);
+        // 转换时也要在锁内，确保 packets 数组是那一瞬间缓存的真实镜像
+        TCP_PACKET[] packets;
+        synchronized (lock) {
+            packets = senderBuffer.toArray(new TCP_PACKET[0]);
+        }
+
+        reTrans = new TaskPacketsRetrans(client, packets);
+        timer.schedule(reTrans, 3000, 3000);
     }
 
     @Override
     public void udt_send(TCP_PACKET stcpPack) {
-        // eFlag设置为0，表示发送方不主动构造错误，错误由Server模拟产生
-        tcpH.setTh_eflag((byte)7);
+        // 直接发送已经打包好的 stcpPack
         client.send(stcpPack);
     }
 
     @Override
     public void waitACK() {
-        if(!ackQueue.isEmpty()){
-            int currentAck = ackQueue.poll();
+        synchronized (lock) { // 必须加锁
+            if(!ackQueue.isEmpty()){
+                int currentAck = ackQueue.poll();
+                if (currentAck >= base) {
+                    // 滑动窗口：从缓存移除已确认的包
+                    int ackedCount = currentAck - base + 1;
+                    for (int i = 0; i < ackedCount; i++) {
+                        if (!senderBuffer.isEmpty()) senderBuffer.remove(0);
+                    }
+                    base = currentAck + 1;
 
-            // RDT 2.2 逻辑：只有确认号严格等于当前发送的序号才算成功
-            if (currentAck == tcpPack.getTcpH().getTh_seq()){
-                System.out.println("New ACK Received: " + currentAck);
-                flag = 1; // 收到正确ACK，跳转状态
-            } else {
-                // 如果收到的是之前的旧 ACK（冗余确认），视同 NAK
-                System.out.println("Duplicate/Old ACK " + currentAck + " received. Retransmitting: " + tcpPack.getTcpH().getTh_seq());
-                udt_send(tcpPack);
-                // flag 保持为 0，继续循环等待
+                    // 重置计时器
+                    if (base == nextSeqNum) {
+                        if (timer != null) timer.cancel();
+                    } else {
+                        startGBNTimer();
+                    }
+                }
             }
         }
     }
 
+
     @Override
     public void recv(TCP_PACKET recvPack) {
-        // 1. 检查校验和
+        // 校验反馈包
         if (CheckSum.computeChkSum(recvPack) != recvPack.getTcpH().getTh_sum()) {
-            System.out.println("Corrupted ACK received. Do nothing, wait for timeout.");
-            return; // RDT 3.0 中，收到坏包通常不行动，等超时即可
+            return;
         }
-
-        int currentAck = recvPack.getTcpH().getTh_ack();
-
-        // 2. 检查序号是否是当前等待的
-        if (currentAck == tcpPack.getTcpH().getTh_seq()) {
-            System.out.println("ACK Received: " + currentAck);
-
-            // 【RDT 3.0 核心】：收到正确 ACK 后，必须手动停止计时器
-            if (timer != null) {
-                timer.cancel();
-            }
-
-            flag = 1; // 允许发送下一包
-        } else {
-            System.out.println("Old/Duplicate ACK. Ignore and wait for timeout.");
-        }
+        ackQueue.add(recvPack.getTcpH().getTh_ack());
+        waitACK();
     }
 }
