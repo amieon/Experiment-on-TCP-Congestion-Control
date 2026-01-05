@@ -1,5 +1,6 @@
 package com.ouc.tcp.test;
 
+import java.io.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TimerTask;
@@ -8,31 +9,43 @@ import com.ouc.tcp.client.UDT_Timer;
 import com.ouc.tcp.message.*;
 
 public class TCP_Sender extends TCP_Sender_ADT {
-
     private int base = 1;
     private int nextSeqNum = 1;
 
-    // --- TCP Reno 状态变量 ---
     private double cwnd = 1.0;
     private double ssthresh = 16.0;
     private int dupACKCount = 0;
     private int lastACK = -1;
 
-    private List<TCP_PACKET> senderBuffer = new ArrayList<TCP_PACKET>();
+    // --- 传输轮次逻辑控制 ---
+    private int roundCount = 0;
+    private int roundBoundary = 1;
+
+    private List senderBuffer = new ArrayList();
     private UDT_Timer timer;
     private TimerTask reTrans;
     private final Object lock = new Object();
+    private PrintWriter logWriter;
 
     public TCP_Sender() {
         super();
         super.initTCP_Sender(this);
+        try {
+            // 性能优化：全局持有流，防止 I/O 阻塞导致卡死
+            logWriter = new PrintWriter(new BufferedWriter(new FileWriter("tahoe_round_data.csv", false)));
+            logWriter.println("Round,cwnd,ssthresh,Type");
+        } catch (IOException e) { e.printStackTrace(); }
+    }
+
+    private void logStatus(String type) {
+        if (logWriter != null) {
+            logWriter.println(roundCount + "," + cwnd + "," + ssthresh + "," + type);
+            logWriter.flush();
+        }
     }
 
     @Override
     public void rdt_send(int dataIndex, int[] appData) {
-        // 打印发送前的状态
-        System.out.println("RENO_SEND: seq=" + nextSeqNum + ", cwnd=" + String.format("%.2f", cwnd) + ", ssthresh=" + ssthresh);
-
         while (true) {
             synchronized (lock) {
                 if (nextSeqNum < base + (int)cwnd) break;
@@ -42,17 +55,15 @@ public class TCP_Sender extends TCP_Sender_ADT {
 
         TCP_HEADER newHeader = new TCP_HEADER();
         newHeader.setTh_seq(nextSeqNum);
-        newHeader.setTh_eflag((byte)7); // 开启综合错误测试
+        newHeader.setTh_eflag((byte)4);
         TCP_SEGMENT newData = new TCP_SEGMENT();
         newData.setData(appData);
         TCP_PACKET tcpPack = new TCP_PACKET(newHeader, newData, destinAddr);
-        tcpPack.getTcpH().setTh_sum(CheckSum.computeChkSum(tcpPack));
+        tcpPack.getTcpH().setTh_sum(CheckSum.computeChkSum(tcpPack)); //
 
         synchronized (lock) {
             senderBuffer.add(tcpPack);
-            if (base == nextSeqNum) {
-                startGBNTimer();
-            }
+            if (base == nextSeqNum) startGBNTimer();
             nextSeqNum++;
         }
         udt_send(tcpPack);
@@ -61,21 +72,20 @@ public class TCP_Sender extends TCP_Sender_ADT {
     private void startGBNTimer() {
         if (timer != null) timer.cancel();
         timer = new UDT_Timer();
-
         TCP_PACKET[] packets;
         synchronized (lock) {
-            packets = senderBuffer.toArray(new TCP_PACKET[0]);
+            packets = (TCP_PACKET[])senderBuffer.toArray(new TCP_PACKET[0]);
         }
-
-        reTrans = new TaskPacketsRetrans(client, packets) {
+        reTrans = new TaskPacketsRetrans(client, packets) { //
             @Override
             public void run() {
                 synchronized (lock) {
-                    // --- Reno 超时处理：与 Tahoe 一致 ---
-                    System.out.println("!!! Timeout: Resetting to Slow Start. cwnd=1.0");
                     ssthresh = Math.max(cwnd / 2.0, 2.0);
-                    cwnd = 1.0;
+                    cwnd = 1.0; // Tahoe 超时回1
                     dupACKCount = 0;
+                    roundCount++;
+                    roundBoundary = nextSeqNum;
+                    logStatus("Timeout");
                 }
                 super.run();
             }
@@ -87,25 +97,16 @@ public class TCP_Sender extends TCP_Sender_ADT {
     public void waitACK() {
         synchronized (lock) {
             if(!ackQueue.isEmpty()){
-                int currentAck = ackQueue.poll();
-
+                int currentAck = (Integer)ackQueue.poll();
                 if (currentAck >= base) {
-                    // --- 情况A：收到新的 ACK (New ACK) ---
-
-                    // 如果我们之前处于快恢复阶段 (dupACKCount >= 3)
-                    if (dupACKCount >= 3) {
-                        // 退出快恢复：将窗口设置为减半后的门限值，并进入拥塞避免
-                        cwnd = ssthresh;
-                        dupACKCount = 0;
-                        System.out.println("--- Exit Fast Recovery ---");
-                    } else {
-                        // 正常的窗口增加逻辑
-                        if (cwnd < ssthresh) {
-                            cwnd += 1.0; // 慢开始
-                        } else {
-                            cwnd += 1.0 / (int)cwnd; // 拥塞避免
-                        }
+                    // --- 轮次更新逻辑 ---
+                    if (currentAck >= roundBoundary) {
+                        roundCount++;
+                        roundBoundary = nextSeqNum;
                     }
+
+                    if (cwnd < ssthresh) cwnd += 1.0; // 慢开始
+                    else cwnd += 1.0 / (int)cwnd;    // 拥塞避免
 
                     int ackedCount = currentAck - base + 1;
                     for (int i = 0; i < ackedCount; i++) {
@@ -113,43 +114,33 @@ public class TCP_Sender extends TCP_Sender_ADT {
                     }
                     base = currentAck + 1;
                     lastACK = currentAck;
+                    dupACKCount = 0;
 
                     if (base == nextSeqNum) {
                         if (timer != null) timer.cancel();
                     } else {
                         startGBNTimer();
                     }
+                    logStatus("NewACK");
                 } else if (currentAck == lastACK) {
-                    // --- 情况B：收到冗余 ACK (Duplicate ACK) ---
                     dupACKCount++;
-
                     if (dupACKCount == 3) {
-                        // --- RENO 核心：进入快恢复 (Fast Recovery) ---
-                        System.out.println("!!! 3 Dup ACKs: Fast Recovery Start.");
                         ssthresh = Math.max(cwnd / 2.0, 2.0);
-                        cwnd = ssthresh + 3.0; // 加 3 是因为已经有 3 个包到达接收端并触发了冗余ACK
-
-                        // 快重传窗口中的第一个包
-                        if (!senderBuffer.isEmpty()) {
-                            udt_send(senderBuffer.get(0));
-                        }
-                    } else if (dupACKCount > 3) {
-                        // 快恢复阶段：每多收到一个冗余ACK，cwnd 暂时增加 1
-                        cwnd += 1.0;
+                        cwnd = 1.0; // Tahoe 3DupACK 同样回1
+                        roundCount++;
+                        roundBoundary = nextSeqNum;
+                        logStatus("3DupACKs");
+                        if (timer != null) timer.cancel();
+                        startGBNTimer();
+                        if (!senderBuffer.isEmpty()) udt_send((TCP_PACKET)senderBuffer.get(0));
                     }
                 }
-                System.out.println("RECV_ACK: ack=" + currentAck + ", cwnd=" + String.format("%.2f", cwnd) + ", ssthresh=" + ssthresh + ", dupACK=" + dupACKCount);
             }
         }
     }
 
-    @Override
-    public void udt_send(TCP_PACKET stcpPack) {
-        client.send(stcpPack);
-    }
-
-    @Override
-    public void recv(TCP_PACKET recvPack) {
+    @Override public void udt_send(TCP_PACKET stcpPack) { client.send(stcpPack); }
+    @Override public void recv(TCP_PACKET recvPack) {
         if (CheckSum.computeChkSum(recvPack) != recvPack.getTcpH().getTh_sum()) return;
         ackQueue.add(recvPack.getTcpH().getTh_ack());
         waitACK();

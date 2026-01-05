@@ -92,7 +92,7 @@ public class TCP_Receiver extends TCP_Receiver_ADT {
     @Override
     public void reply(TCP_PACKET replyPack) {
         // 设置为 0，确保反馈包本身在测试中尽可能不丢失，以便观察数据重传逻辑
-        tcpH.setTh_eflag((byte)0);
+        tcpH.setTh_eflag((byte)4);
         client.send(replyPack);
     }
 }
