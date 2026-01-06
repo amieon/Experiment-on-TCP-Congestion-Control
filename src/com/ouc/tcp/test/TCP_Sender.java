@@ -4,6 +4,7 @@ import java.io.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TimerTask;
+import java.util.Collections;
 import com.ouc.tcp.client.TCP_Sender_ADT;
 import com.ouc.tcp.client.UDT_Timer;
 import com.ouc.tcp.message.*;
@@ -11,41 +12,26 @@ import com.ouc.tcp.message.*;
 public class TCP_Sender extends TCP_Sender_ADT {
     private int base = 1;
     private int nextSeqNum = 1;
-
     private double cwnd = 1.0;
     private double ssthresh = 16.0;
-    private int dupACKCount = 0;
-    private int lastACK = -1;
 
-    // --- 传输轮次逻辑控制 ---
-    private int roundCount = 0;
-    private int roundBoundary = 1;
+    // 缓存已发送但未被 ACK 的包
+    private List<TCP_PACKET> senderBuffer = Collections.synchronizedList(new ArrayList<TCP_PACKET>());
+    // 记录包是否被确认 (SR 关键)
+    private List<Boolean> ackedStatus = Collections.synchronizedList(new ArrayList<Boolean>());
 
-    private List senderBuffer = new ArrayList();
     private UDT_Timer timer;
     private TimerTask reTrans;
     private final Object lock = new Object();
-    private PrintWriter logWriter;
 
     public TCP_Sender() {
         super();
         super.initTCP_Sender(this);
-        try {
-            // 性能优化：全局持有流，防止 I/O 阻塞导致卡死
-            logWriter = new PrintWriter(new BufferedWriter(new FileWriter("tahoe_round_data.csv", false)));
-            logWriter.println("Round,cwnd,ssthresh,Type");
-        } catch (IOException e) { e.printStackTrace(); }
-    }
-
-    private void logStatus(String type) {
-        if (logWriter != null) {
-            logWriter.println(roundCount + "," + cwnd + "," + ssthresh + "," + type);
-            logWriter.flush();
-        }
     }
 
     @Override
     public void rdt_send(int dataIndex, int[] appData) {
+        // 检查发送窗口
         while (true) {
             synchronized (lock) {
                 if (nextSeqNum < base + (int)cwnd) break;
@@ -59,35 +45,33 @@ public class TCP_Sender extends TCP_Sender_ADT {
         TCP_SEGMENT newData = new TCP_SEGMENT();
         newData.setData(appData);
         TCP_PACKET tcpPack = new TCP_PACKET(newHeader, newData, destinAddr);
-        tcpPack.getTcpH().setTh_sum(CheckSum.computeChkSum(tcpPack)); //
+        tcpPack.getTcpH().setTh_sum(CheckSum.computeChkSum(tcpPack));
 
         synchronized (lock) {
             senderBuffer.add(tcpPack);
-            if (base == nextSeqNum) startGBNTimer();
+            ackedStatus.add(false); // 初始为未确认
+            if (base == nextSeqNum) startSRTimer();
             nextSeqNum++;
         }
         udt_send(tcpPack);
     }
 
-    private void startGBNTimer() {
+    private void startSRTimer() {
         if (timer != null) timer.cancel();
         timer = new UDT_Timer();
-        TCP_PACKET[] packets;
-        synchronized (lock) {
-            packets = (TCP_PACKET[])senderBuffer.toArray(new TCP_PACKET[0]);
-        }
-        reTrans = new TaskPacketsRetrans(client, packets) { //
+
+        reTrans = new TimerTask() {
             @Override
             public void run() {
                 synchronized (lock) {
-                    ssthresh = Math.max(cwnd / 2.0, 2.0);
-                    cwnd = 1.0; // Tahoe 超时回1
-                    dupACKCount = 0;
-                    roundCount++;
-                    roundBoundary = nextSeqNum;
-                    logStatus("Timeout");
+                    if (!senderBuffer.isEmpty()) {
+                        // SR 超时只重传 base 指向的那个未确认的包
+                        udt_send(senderBuffer.get(0));
+                        // 拥塞控制调整
+                        ssthresh = Math.max(cwnd / 2.0, 2.0);
+                        cwnd = 1.0;
+                    }
                 }
-                super.run();
             }
         };
         timer.schedule(reTrans, 3000, 3000);
@@ -98,41 +82,27 @@ public class TCP_Sender extends TCP_Sender_ADT {
         synchronized (lock) {
             if(!ackQueue.isEmpty()){
                 int currentAck = (Integer)ackQueue.poll();
-                if (currentAck >= base) {
-                    // --- 轮次更新逻辑 ---
-                    if (currentAck >= roundBoundary) {
-                        roundCount++;
-                        roundBoundary = nextSeqNum;
-                    }
 
-                    if (cwnd < ssthresh) cwnd += 1.0; // 慢开始
-                    else cwnd += 1.0 / (int)cwnd;    // 拥塞避免
+                // 找到 ACK 对应的包在 buffer 中的索引
+                int index = currentAck - base;
+                if (index >= 0 && index < ackedStatus.size()) {
+                    ackedStatus.set(index, true); // 标记该包已收到
 
-                    int ackedCount = currentAck - base + 1;
-                    for (int i = 0; i < ackedCount; i++) {
-                        if (!senderBuffer.isEmpty()) senderBuffer.remove(0);
+                    // 如果确认的是 base 包，则滑动窗口
+                    while (!ackedStatus.isEmpty() && ackedStatus.get(0)) {
+                        ackedStatus.remove(0);
+                        senderBuffer.remove(0);
+                        base++;
+
+                        // 拥塞控制：滑动时增加窗口
+                        if (cwnd < ssthresh) cwnd += 1.0;
+                        else cwnd += 1.0 / (int)cwnd;
                     }
-                    base = currentAck + 1;
-                    lastACK = currentAck;
-                    dupACKCount = 0;
 
                     if (base == nextSeqNum) {
                         if (timer != null) timer.cancel();
                     } else {
-                        startGBNTimer();
-                    }
-                    logStatus("NewACK");
-                } else if (currentAck == lastACK) {
-                    dupACKCount++;
-                    if (dupACKCount == 3) {
-                        ssthresh = Math.max(cwnd / 2.0, 2.0);
-                        cwnd = 1.0; // Tahoe 3DupACK 同样回1
-                        roundCount++;
-                        roundBoundary = nextSeqNum;
-                        logStatus("3DupACKs");
-                        if (timer != null) timer.cancel();
-                        startGBNTimer();
-                        if (!senderBuffer.isEmpty()) udt_send((TCP_PACKET)senderBuffer.get(0));
+                        startSRTimer(); // 为新的 base 包计时
                     }
                 }
             }
