@@ -90,7 +90,7 @@ public class TCP_Sender extends TCP_Sender_ADT {
                 super.run();
             }
         };
-        timer.schedule(reTrans, 2000, 2000);
+        timer.schedule(reTrans, 3000, 3000);
     }
 
     @Override
@@ -126,7 +126,8 @@ public class TCP_Sender extends TCP_Sender_ADT {
                     dupACKCount++;
                     if (dupACKCount == 3) {
                         ssthresh = Math.max(cwnd / 2.0, 2.0);
-                        cwnd = 1.0; // Tahoe 3DupACK 同样回1
+                        cwnd = ssthresh + 3.0; // ← 关键改进：不设为 1！
+                        udt_send(senderBuffer.get(0)); // 快重传
                         roundCount++;
                         roundBoundary = nextSeqNum;
                         logStatus("3DupACKs");
@@ -134,7 +135,11 @@ public class TCP_Sender extends TCP_Sender_ADT {
                         startGBNTimer();
                         if (!senderBuffer.isEmpty()) udt_send((TCP_PACKET)senderBuffer.get(0));
                     }
+                    else if (dupACKCount > 3) {
+                        cwnd += 1.0; // 每多一个冗余 ACK，窗口临时 +1
+                    }
                 }
+
             }
         }
     }
