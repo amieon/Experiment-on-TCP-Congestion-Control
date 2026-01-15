@@ -1,153 +1,296 @@
+/***************************2.1: ACK/NACK
+ **************************** Feng Hong; 2015-12-09*/
+
 package com.ouc.tcp.test;
 
-import java.io.*;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.TimerTask;
 import com.ouc.tcp.client.TCP_Sender_ADT;
-import com.ouc.tcp.client.UDT_Timer;
 import com.ouc.tcp.message.*;
+import com.ouc.tcp.tool.TCP_TOOL;
 
+import java.io.BufferedWriter;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.util.LinkedList;
+import java.util.Timer;
+import java.util.TimerTask;
+import java.util.concurrent.LinkedBlockingDeque;
+
+/**
+ * TCP Sender (supports cumulative ACK, single retransmission timer, Reno-style fast retransmit/recovery).
+ *
+ * Notes for this lab framework:
+ *  - seq increases by 1 per packet (not by bytes)
+ *  - receiver ACK field is "next expected seq" (cumulative)
+ */
 public class TCP_Sender extends TCP_Sender_ADT {
-    private int base = 1;
-    private int nextSeqNum = 1;
 
-    private double cwnd = 1.0;
-    private double ssthresh = 16.0;
-    private int dupACKCount = 0;
-    private int lastACK = -1;
+    // ----- Loss test limiter (optional) -----
+    private static final int MAX_PACKETS = 10; // 丢包测试时，只发10个包
+    private static int sendCount = 0;
+    private static final Object lock = new Object();
 
-    // --- 传输轮次逻辑控制 ---
-    private int roundCount = 0;
-    private int roundBoundary = 1;
+    // ----- Sliding window -----
+    private static final int WINDOW_SIZE = 8; // receiver window is also 8 in this lab
+    private static final int SEQ_SPACE = 16;  // sequence number space (mod 16)
 
-    private List senderBuffer = new ArrayList();
-    private UDT_Timer timer;
-    private TimerTask reTrans;
-    private final Object lock = new Object();
-    private PrintWriter logWriter;
+    private int base = 0;        // oldest unACKed seq
+    private int nextSeqNum = 0;  // next seq to use
+
+    // sent-but-not-acked packets, in sending order
+    private final LinkedBlockingDeque<TCP_PACKET> window = new LinkedBlockingDeque<>();
+    // packets waiting to be sent when cwnd/window allows
+    private final LinkedList<TCP_PACKET> pending = new LinkedList<>();
+
+    // ----- Congestion control (Reno) -----
+    private double cwnd = 1.0;      // in packets
+    private int ssthresh = 8;
+    private boolean inFastRecovery = false;
+    private int dupAckCount = 0;
+    private int lastAck = -1;
+
+    // ----- Single retransmission timer (for base) -----
+    private final Timer timer = new Timer(true);
+    private TimerTask currentTask = null;
+    private static final int RTO_MS = 2000;
+
+    // ACK queue (framework delivers ACKs via recv(); we process immediately)
+    private final LinkedList<Integer> ackQueue = new LinkedList<>();
 
     public TCP_Sender() {
         super();
         super.initTCP_Sender(this);
-        try {
-            // 性能优化：全局持有流，防止 I/O 阻塞导致卡死
-            logWriter = new PrintWriter(new BufferedWriter(new FileWriter("tahoe_round_data.csv", false)));
-            logWriter.println("Round,cwnd,ssthresh,Type");
-        } catch (IOException e) { e.printStackTrace(); }
-    }
-
-    private void logStatus(String type) {
-        if (logWriter != null) {
-            logWriter.println(roundCount + "," + cwnd + "," + ssthresh + "," + type);
-            logWriter.flush();
-        }
     }
 
     @Override
     public void rdt_send(int dataIndex, int[] appData) {
-        while (true) {
-            synchronized (lock) {
-                if (nextSeqNum < base + (int)cwnd) break;
-            }
-            try { Thread.sleep(5); } catch (InterruptedException e) {}
-        }
-
-        TCP_HEADER newHeader = new TCP_HEADER();
-        newHeader.setTh_seq(nextSeqNum);
-        newHeader.setTh_eflag((byte)4);
-        TCP_SEGMENT newData = new TCP_SEGMENT();
-        newData.setData(appData);
-        TCP_PACKET tcpPack = new TCP_PACKET(newHeader, newData, destinAddr);
-        tcpPack.getTcpH().setTh_sum(CheckSum.computeChkSum(tcpPack)); //
-
+        // 丢包测试限流（不影响协议正确性）
         synchronized (lock) {
-            senderBuffer.add(tcpPack);
-            if (base == nextSeqNum) startGBNTimer();
-            nextSeqNum++;
-        }
-        udt_send(tcpPack);
-    }
-
-    private void startGBNTimer() {
-        if (timer != null) timer.cancel();
-        timer = new UDT_Timer();
-        TCP_PACKET[] packets;
-        synchronized (lock) {
-            packets = (TCP_PACKET[])senderBuffer.toArray(new TCP_PACKET[0]);
-        }
-        reTrans = new TaskPacketsRetrans(client, packets) { //
-            @Override
-            public void run() {
-                synchronized (lock) {
-                    ssthresh = Math.max(cwnd / 2.0, 2.0);
-                    cwnd = 1.0; // Tahoe 超时回1
-                    dupACKCount = 0;
-                    roundCount++;
-                    roundBoundary = nextSeqNum;
-                    logStatus("Timeout");
-                }
-                super.run();
+            if (sendCount >= MAX_PACKETS) {
+                System.out.println(">>> [LIMIT] Stop sending after " + MAX_PACKETS + " packets");
+                return;
             }
-        };
-        timer.schedule(reTrans, 3000, 3000);
+            sendCount++;
+        }
+
+        // build packet
+        TCP_HEADER hdr = new TCP_HEADER();
+        hdr.setTh_seq(nextSeqNum);
+        hdr.setTh_ack(0);
+        hdr.setTh_eflag((byte) 0);
+
+        TCP_SEGMENT seg = new TCP_SEGMENT(appData);
+        TCP_PACKET pkt = new TCP_PACKET(hdr, seg, destinAddr);
+        hdr.setTh_sum(CheckSum.computeChkSum(pkt));
+        pkt.setTcpH(hdr);
+
+        nextSeqNum = (nextSeqNum + 1) % SEQ_SPACE;
+
+        // enqueue then try send
+        pending.add(pkt);
+        trySendPackets();
     }
 
     @Override
+    public void udt_send(TCP_PACKET stcpPack) {
+        TCP_HEADER hdr = stcpPack.getTcpH();
+        hdr.setTh_eflag((byte) 7);
+        hdr.setTh_sum(CheckSum.computeChkSum(stcpPack));
+        stcpPack.setTcpH(hdr);
+
+        System.out.printf(">>> Sending seq=%d%n", hdr.getTh_seq());
+        client.send(stcpPack);
+    }
+
+    @Override
+    public void recv(TCP_PACKET recvPack) {
+        int ack = recvPack.getTcpH().getTh_ack();
+        System.out.println("Receive ACK Number: " + ack);
+
+        // checksum verify; if bad, ignore
+        if (CheckSum.computeChkSum(recvPack) != recvPack.getTcpH().getTh_sum()) {
+            System.out.println(">>> [BAD ACK] checksum mismatch, ignore");
+            return;
+        }
+
+        ackQueue.add(ack);
+        waitACK();
+    }
+
+    // process one ACK from queue
     public void waitACK() {
-        synchronized (lock) {
-            if(!ackQueue.isEmpty()){
-                int currentAck = (Integer)ackQueue.poll();
-                if (currentAck >= base) {
-                    // --- 轮次更新逻辑 ---
-                    if (currentAck >= roundBoundary) {
-                        roundCount++;
-                        roundBoundary = nextSeqNum;
-                    }
+        Integer ackObj = ackQueue.poll();
+        if (ackObj == null) return;
 
-                    if (cwnd < ssthresh) cwnd += 1.0; // 慢开始
-                    else cwnd += 1.0 / (int)cwnd;    // 拥塞避免
+        int ack = ackObj;
 
-                    int ackedCount = currentAck - base + 1;
-                    for (int i = 0; i < ackedCount; i++) {
-                        if (!senderBuffer.isEmpty()) senderBuffer.remove(0);
-                    }
-                    base = currentAck + 1;
-                    lastACK = currentAck;
-                    dupACKCount = 0;
+        // new ACK? (cumulative ack = next expected)
+        if (lastAck == -1) {
+            lastAck = ack;
+            dupAckCount = 0;
+            onNewAckAdvance(ack);
+            return;
+        }
 
-                    if (base == nextSeqNum) {
-                        if (timer != null) timer.cancel();
-                    } else {
-                        startGBNTimer();
-                    }
-                    logStatus("NewACK");
-                } else if (currentAck == lastACK) {
-                    dupACKCount++;
-                    if (dupACKCount == 3) {
-                        ssthresh = Math.max(cwnd / 2.0, 2.0);
-                        cwnd = ssthresh + 3.0; // ← 关键改进：不设为 1！
-                        udt_send(senderBuffer.get(0)); // 快重传
-                        roundCount++;
-                        roundBoundary = nextSeqNum;
-                        logStatus("3DupACKs");
-                        if (timer != null) timer.cancel();
-                        startGBNTimer();
-                        if (!senderBuffer.isEmpty()) udt_send((TCP_PACKET)senderBuffer.get(0));
-                    }
-                    else if (dupACKCount > 3) {
-                        cwnd += 1.0; // 每多一个冗余 ACK，窗口临时 +1
-                    }
-                }
+        if (ack == lastAck) {
+            handleDupAck(ack);
+            return;
+        }
 
+        // ack advanced (consider modular compare)
+        if (isGreaterThan(ack, lastAck)) {
+            dupAckCount = 0;
+            if (inFastRecovery) {
+                // exit fast recovery
+                cwnd = ssthresh;
+                inFastRecovery = false;
+            } else {
+                // slow start / congestion avoidance
+                if (cwnd < ssthresh) cwnd += 1.0;
+                else cwnd += 1.0 / cwnd;
+            }
+
+            lastAck = ack;
+            onNewAckAdvance(ack);
+        }
+    }
+
+    private void onNewAckAdvance(int ack) {
+        // slide window: remove all packets with seq < ack in modular sense
+        while (!window.isEmpty()) {
+            int seq0 = window.peekFirst().getTcpH().getTh_seq();
+            if (seq0 == ack) break;
+            // seq0 is cumulatively ACKed
+            window.pollFirst();
+            base = (base + 1) % SEQ_SPACE;
+        }
+
+        // restart timer for new base
+        if (window.isEmpty()) {
+            stopTimer();
+        } else {
+            restartTimer();
+        }
+
+        // try send more (window opened or cwnd increased)
+        trySendPackets();
+
+        logState("NEW_ACK", ack);
+    }
+
+    private void handleDupAck(int ack) {
+        dupAckCount++;
+        System.out.println(">>> [DUP ACK] count=" + dupAckCount);
+
+        if (dupAckCount == 3 && !inFastRecovery) {
+            // fast retransmit
+            ssthresh = Math.max(2, (int) Math.floor(cwnd / 2.0));
+            cwnd = ssthresh + 3; // inflate
+            inFastRecovery = true;
+
+            fastRetransmit(ack);
+            logState("FAST_RETX", ack);
+
+        } else if (dupAckCount > 3 && inFastRecovery) {
+            // each additional dupACK inflates cwnd by 1 packet and try send new data
+            cwnd += 1.0;
+            trySendPackets();
+            logState("FAST_RECOVERY", ack);
+        }
+    }
+
+    private void fastRetransmit(int ack) {
+        // receiver ACK is "next expected seq", so missing packet seq == ack
+        int expectedSeq = ack;
+
+        for (TCP_PACKET p : window) {
+            if (p.getTcpH().getTh_seq() == expectedSeq) {
+                System.out.println(">>> [FAST RETX] retransmit seq=" + expectedSeq);
+                udt_send(p);
+                restartTimer(); // keep single timer for base
+                break;
             }
         }
     }
 
-    @Override public void udt_send(TCP_PACKET stcpPack) { client.send(stcpPack); }
-    @Override public void recv(TCP_PACKET recvPack) {
-        if (CheckSum.computeChkSum(recvPack) != recvPack.getTcpH().getTh_sum()) return;
-        ackQueue.add(recvPack.getTcpH().getTh_ack());
-        waitACK();
+    private void trySendPackets() {
+        int cwndPkts = (int) Math.floor(cwnd);
+        int allowed = Math.min(WINDOW_SIZE, Math.max(1, cwndPkts));
+
+        while (!pending.isEmpty() && window.size() < allowed) {
+            TCP_PACKET pkt = pending.removeFirst();
+            window.offerLast(pkt);
+            udt_send(pkt);
+
+            // start timer if window was empty before adding
+            if (window.size() == 1) {
+                restartTimer();
+            }
+        }
+    }
+
+    // ----- Timer helpers -----
+    private void restartTimer() {
+        stopTimer();
+        currentTask = new TimerTask() {
+            @Override
+            public void run() {
+                handleTimeout();
+            }
+        };
+        timer.schedule(currentTask, RTO_MS);
+    }
+
+    private void stopTimer() {
+        if (currentTask != null) {
+            currentTask.cancel();
+            currentTask = null;
+        }
+    }
+
+    private void handleTimeout() {
+        if (window.isEmpty()) return;
+
+        System.out.println(">>> [TIMEOUT] base seq=" + window.peekFirst().getTcpH().getTh_seq());
+
+        // Tahoe/Reno common timeout reaction
+        ssthresh = Math.max(2, (int) Math.floor(cwnd / 2.0));
+        cwnd = 1.0;
+        inFastRecovery = false;
+        dupAckCount = 0;
+
+        // retransmit oldest unACKed packet (single timer)
+        TCP_PACKET p = window.peekFirst();
+        if (p != null) {
+            udt_send(p);
+        }
+        restartTimer();
+
+        logState("TIMEOUT", lastAck);
+    }
+
+    // ----- Utility -----
+    private boolean isGreaterThan(int a, int b) {
+        int diff = a - b;
+        return diff > 0 && diff < SEQ_SPACE / 2;
+    }
+
+    private void logState(String tag, int ack) {
+        String msg = "TIME=" + System.currentTimeMillis() +
+                " | " + tag +
+                " | ACK=" + ack +
+                " | cwnd=" + String.format("%.2f", cwnd) +
+                " | ssthresh=" + ssthresh +
+                " | state=" + (inFastRecovery ? "FastRecovery" : (cwnd < ssthresh ? "SlowStart" : "CongAvoid"));
+        log(msg);
+    }
+
+    private void log(String msg) {
+        // write to relative path (avoid hard-coded drive letters)
+        String logPath = "Sender_Log.txt";
+        try (BufferedWriter writer = new BufferedWriter(new FileWriter(logPath, true))) {
+            writer.write(msg);
+            writer.newLine();
+        } catch (IOException ignored) {
+        }
     }
 }
