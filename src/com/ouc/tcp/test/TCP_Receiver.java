@@ -1,143 +1,139 @@
-/***************************2.1: ACK/NACK*****************/
-/***** Feng Hong; 2015-12-09******************************/
+/**
+ * 2.1: ACK/NACK
+ * Feng Hong; 2015-12-09
+ */
+
 package com.ouc.tcp.test;
 
-import java.io.BufferedWriter;
-import java.io.File;
-import java.io.FileWriter;
-import java.io.IOException;
-import java.net.InetAddress;
-import java.util.TimerTask;
-
-import com.ouc.tcp.client.TCP_Receiver_ADT;
-import com.ouc.tcp.client.UDT_Timer;
+import com.ouc.tcp.client.*;
+import com.ouc.tcp.client.*;
 import com.ouc.tcp.message.*;
 
-/**
- * TCP Receiver (cumulative ACK = next expected seq, with out-of-order buffering).
- */
+import java.io.*;
+import java.util.TimerTask;
+
 public class TCP_Receiver extends TCP_Receiver_ADT {
+    TCP_PACKET ackPack;
+    // 接收者窗口
 
-    private static final int RECV_WINDOW = 8; // 接收窗口
-    private static final int SEQ_SPACE = 16;  // 序列号空间大小（mod 16）
+    protected int size = 16;
+    protected TCP_PACKET[] window_tcpPacket;
+    protected boolean[] window_buffered;
 
-    private int expected = 0; // next expected seq (cumulative ACK)
-    private final boolean[] received = new boolean[SEQ_SPACE];
-    private final TCP_SEGMENT[] buffer = new TCP_SEGMENT[SEQ_SPACE];
+    protected int base;
 
-    private InetAddress senderAddr;
+    void reset(int x){
+        window_tcpPacket[x] = null;
+        window_buffered[x] = false;
+    }
 
-    // delayed ACK
+    protected int GETIDX(int sequence) { return sequence % size; }
+
+    TCP_PACKET getPacketToDeliver() {
+        if (!window_buffered[GETIDX(base)]) return null;
+        TCP_PACKET packet = window_tcpPacket[GETIDX(base)];
+        reset(GETIDX(base));
+        base += 1;
+        return packet;
+    }
+
     private UDT_Timer timer = new UDT_Timer();
-    private boolean delayedAckPending = false;
-    private static final int DELAY_ACK_MS = 500;
 
+    /* 构造函数 */
     public TCP_Receiver() {
+        // 调用超类构造函数
         super();
+        // 初始化 TCP 接收端
         super.initTCP_Receiver(this);
-
-        for (int i = 0; i < SEQ_SPACE; i++) {
-            received[i] = false;
-            buffer[i] = null;
+        this.base = 0;
+        this.window_tcpPacket = new TCP_PACKET[size];
+        this.window_buffered = new boolean[size];
+        for (int i = 0; i < size; i += 1) {
+            reset(i);
         }
     }
-
+    private void ToSendAllPacket(TCP_PACKET recvPack){
+        TCP_PACKET packet = getPacketToDeliver();
+        if(packet == null)return;
+        // 提取数据并放入交付队列
+        dataQueue.add(packet.getTcpS().getData());
+        // 准备 ACK 报文段
+        tcpH.setTh_ack(packet.getTcpH().getTh_seq());
+        ackPack = new TCP_PACKET(tcpH, tcpS, recvPack.getSourceAddr());
+        tcpH.setTh_sum(CheckSum.computeChkSum(ackPack));
+        ackPack.setTcpH(tcpH);
+        // 获取下一个可交付的数据包
+        packet = getPacketToDeliver();
+        ToSendAllPacket(recvPack);
+    }
     @Override
+    // 接收到数据报：检查校验和，设置回复的 ACK 报文段
     public void rdt_recv(TCP_PACKET recvPack) {
-        this.senderAddr = recvPack.getSourceAddr();
-
-        // checksum verify
+        // 校验和检查：若校验失败则丢弃该报文段
         if (CheckSum.computeChkSum(recvPack) != recvPack.getTcpH().getTh_sum()) {
-            // bad packet: drop, send duplicate ACK of current expected
-            sendAck(expected);
+            System.out.println("Error, Discarded.");
+            deliver_data();
             return;
         }
 
-        int seq = recvPack.getTcpH().getTh_seq();
+        // 将接收到的包放入接收窗口缓冲，获得缓冲处理结果
 
-        // check if seq within receive window [expected, expected+RECV_WINDOW)
-        int diff = (seq - expected + SEQ_SPACE) % SEQ_SPACE;
-        if (diff >= RECV_WINDOW) {
-            // out of window (too old or too new): send duplicate ACK
-            sendAck(expected);
-            return;
+
+
+        int sequence = (recvPack.getTcpH().getTh_seq()+size) / 100;
+        boolean bufferResult;
+        if (sequence >= base + size || sequence < base) bufferResult = false;
+        else{
+            window_tcpPacket[GETIDX(sequence)] = recvPack;
+            window_buffered[GETIDX(sequence)] = true;
+            if (sequence == base) bufferResult = true;
+            else bufferResult = false;
         }
 
-        // buffer if not already received
-        int idx = seq % SEQ_SPACE;
-        if (!received[idx]) {
-            buffer[idx] = recvPack.getTcpS();
-            received[idx] = true;
-        }
+        System.out.println("Buffering result: 包 " + recvPack.getTcpH().getTh_seq() + " " + bufferResult);
 
-        // if we got the expected seq, deliver as much as possible
-        if (seq == expected) {
-            while (received[expected % SEQ_SPACE]) {
-                TCP_SEGMENT seg = buffer[expected % SEQ_SPACE];
-                dataQueue.add(seg.getData());
-                received[expected % SEQ_SPACE] = false;
-                buffer[expected % SEQ_SPACE] = null;
-                expected = (expected + 1) % SEQ_SPACE;
-            }
-
-            // delayed ACK policy:
-            // - first time: delay one ACK
-            // - if another in-order advancement happens before timer fires: send immediately
-            if (!delayedAckPending) {
-                delayedAckPending = true;
-                scheduleDelayedAck();
-            } else {
-                cancelDelayedAck();
-                delayedAckPending = false;
-                sendAck(expected);
-            }
-        } else {
-            // out-of-order within window: immediate duplicate ACK helps fast retransmit
-            sendAck(expected);
-        }
-    }
-
-    private void scheduleDelayedAck() {
-        cancelDelayedAck();
-        timer = new UDT_Timer();
-        timer.schedule(new TimerTask() {
-            @Override
-            public void run() {
-                sendAck(expected);
-                delayedAckPending = false;
-            }
-        }, DELAY_ACK_MS);
-    }
-
-    private void cancelDelayedAck() {
-        try {
+        // 如果是窗口左沿的数据包，计时 500ms 等到其他包
+        if (bufferResult) {
             timer.cancel();
-        } catch (Exception ignored) {
+            timer = new UDT_Timer();
+            // 处理所有可交付的数据包
+            ToSendAllPacket(recvPack);
+            // 设置延迟 ACK
+            timer.schedule(
+                    new TimerTask() {@Override public void run() {reply(ackPack);}}, 500);
+        } else {
+            reply(ackPack);
         }
-    }
 
-    private void sendAck(int ackNum) {
-        tcpH.setTh_ack(ackNum);
-        TCP_PACKET ackPkt = new TCP_PACKET(tcpH, new TCP_SEGMENT(new int[0]), senderAddr);
-        tcpH.setTh_sum(CheckSum.computeChkSum(ackPkt));
-        reply(ackPkt);
+        // 交付数据
+        System.out.println();
+        deliver_data();
     }
 
     @Override
-    //交付数据（将数据写入文件）；不需要修改
     public void deliver_data() {
-        File fw = new File("recvData.txt");
-        try (BufferedWriter writer = new BufferedWriter(new FileWriter(fw, true))) {
-            while (!dataQueue.isEmpty()) {
-                int[] data = dataQueue.poll();
-                for (int v : data) {
-                    writer.write(v + "\n");
-                }
-                writer.flush();
-            }
+        try (BufferedWriter out = new BufferedWriter(new FileWriter("recvData.txt", true))) {
+            processQueue(out);
         } catch (IOException e) {
             e.printStackTrace();
         }
+    }
+
+    private void processQueue(BufferedWriter writer) throws IOException {
+        int[] batch = dataQueue.poll();
+        if (batch == null) return;
+
+        writeBatch(batch, writer);
+        processQueue(writer);
+    }
+
+    private void writeBatch(int[] values, BufferedWriter w) throws IOException {
+        int i = 0;
+        while (i < values.length) {
+            w.write(values[i] + "\n");
+            i++;
+        }
+        w.flush();
     }
 
     @Override
@@ -146,3 +142,6 @@ public class TCP_Receiver extends TCP_Receiver_ADT {
         client.send(replyPack);
     }
 }
+
+
+
